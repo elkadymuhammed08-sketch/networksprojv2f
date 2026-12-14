@@ -33,7 +33,7 @@ same Wi-Fi network. Nothing is installed on the phones.
 2. Compile:
 
    ```
-   javac -d out *.java
+   javac -d out src/networks/*.java
    ```
 
 3. Start the server:
@@ -52,7 +52,7 @@ Stop the server with Ctrl+C. Accounts and history are saved in the
 
 ## Project structure
 
-All source files are in the repository root (Java package `networks`).
+All source files are in `src/networks` (Java package `networks`).
 
 | File | Responsibility |
 |---|---|
