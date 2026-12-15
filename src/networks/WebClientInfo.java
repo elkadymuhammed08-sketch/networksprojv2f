@@ -6,35 +6,35 @@ import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.*;
 import java.util.concurrent.*;
-class WebClientInfo {
+class WebClientInfo { // one record per browser: ID, IP, user, last-seen time
         final String sid;
         final String ip;
         volatile String userId;
         volatile long lastSeenMs;
 
-        WebClientInfo(String sid, String ip, String userId, long lastSeenMs) {
+        WebClientInfo(String sid, String ip, String userId, long lastSeenMs) { // constructor: stores the four values
             this.sid = sid;
             this.ip = ip;
             this.userId = userId;
             this.lastSeenMs = lastSeenMs;
         }
     
-static void handleHttp(String requestLine, BufferedReader in, OutputStream rawOut, Socket socket) throws IOException {
+static void handleHttp(String requestLine, BufferedReader in, OutputStream rawOut, Socket socket) throws IOException { // handles one HTTP request from start to finish
         Map<String, String> headers = new LinkedHashMap<>();
         String header;
-        while ((header = in.readLine()) != null && !header.isEmpty()) {
+        while ((header = in.readLine()) != null && !header.isEmpty()) { // read headers until the blank line, names lowercased
             int colon = header.indexOf(':');
             if (colon > 0) headers.put(header.substring(0, colon).trim().toLowerCase(Locale.ROOT), header.substring(colon + 1).trim());
         }
 
-        String[] requestParts = requestLine.split(" ");
+        String[] requestParts = requestLine.split(" "); // split request line into method, path and query params
         String method = requestParts.length > 0 ? requestParts[0].toUpperCase(Locale.ROOT) : "GET";
         String pathAndQuery = requestParts.length >= 2 ? requestParts[1] : "/";
         String path = pathAndQuery.contains("?") ? pathAndQuery.substring(0, pathAndQuery.indexOf('?')) : pathAndQuery;
         String query = pathAndQuery.contains("?") ? pathAndQuery.substring(pathAndQuery.indexOf('?') + 1) : "";
         Map<String, String> params = ClientHandler.parseQueryParams(query);
 
-        if ("POST".equals(method)) {
+        if ("POST".equals(method)) { // read form body by Content-Length (max 65,536), merge into params
             int contentLength = (int) Math.max(0L, Math.min(65_536L,
                     ClientHandler.parseLongOrDefault(headers.get("content-length"), 0L)));
             StringBuilder body = new StringBuilder(contentLength);
@@ -47,7 +47,7 @@ static void handleHttp(String requestLine, BufferedReader in, OutputStream rawOu
             params.putAll(bodyParams);
         }
 
-        Map<String, String> cookies = new LinkedHashMap<>();
+        Map<String, String> cookies = new LinkedHashMap<>(); // parse the Cookie header into name -> value
         String cookieHeader = headers.get("cookie");
         if (cookieHeader != null) {
             for (String part : cookieHeader.split(";")) {
@@ -56,8 +56,8 @@ static void handleHttp(String requestLine, BufferedReader in, OutputStream rawOu
             }
         }
 
-        String clientIp = socket.getInetAddress() != null ? socket.getInetAddress().getHostAddress() : "unknown";
-        String sid = cookies.get("csen_client_sid");
+        String clientIp = socket.getInetAddress() != null ? socket.getInetAddress().getHostAddress() : "unknown"; // client IP from the socket
+        String sid = cookies.get("csen_client_sid"); // browser ID cookie; make a random one if missing or invalid
         if (sid == null || !sid.matches("web_[0-9a-f]{32}")) {
             byte[] idBytes = new byte[16];
             server.RNG.nextBytes(idBytes);
@@ -65,7 +65,7 @@ static void handleHttp(String requestLine, BufferedReader in, OutputStream rawOu
         }
         String setClientSidHeader = "Set-Cookie: csen_client_sid=" + sid + "; Path=/; SameSite=Lax\r\n";
 
-        String token = cookies.getOrDefault("csen_sid", "");
+        String token = cookies.getOrDefault("csen_sid", ""); // login token -> username; expire if idle, else refresh last-seen
         String user = server.webSessions.get(token);
         Long lastSeen = server.webSessionLastSeen.get(token);
         long requestNow = System.currentTimeMillis();
@@ -77,15 +77,15 @@ static void handleHttp(String requestLine, BufferedReader in, OutputStream rawOu
         } else if (user != null) {
             server.webSessionLastSeen.put(token, requestNow);
         }
-        boolean authenticated = user != null && server.registeredUsers.containsKey(user);
+        boolean authenticated = user != null && server.registeredUsers.containsKey(user); // logged in only if a registered user; otherwise a guest name
         if (!authenticated) user = "guest-" + ClientHandler.deriveStableDeviceId(socket);
-        String peer = params.getOrDefault("peer", "ALL").trim();
+        String peer = params.getOrDefault("peer", "ALL").trim(); // which chat is open, default ALL
         if (peer.isEmpty()) peer = "ALL";
         String statusBanner = params.getOrDefault("status", "");
         String setCookieHeaders = setClientSidHeader;
 
-        if ("/auth".equals(path)) {
-            if (!"POST".equals(method)) {
+        if ("/auth".equals(path)) { // register / login / delete account, then redirect with result
+            if (!"POST".equals(method)) { // only POST allowed -> 405
                 sendHttp(rawOut, 405, "Method Not Allowed", "text/plain; charset=UTF-8", "Use POST for authentication.", "Allow: POST\r\n");
                 return;
             }
@@ -93,9 +93,9 @@ static void handleHttp(String requestLine, BufferedReader in, OutputStream rawOu
             String authUser = params.getOrDefault("authUser", "").trim();
             String authPass = params.getOrDefault("authPass", "");
             String result;
-            if ("register".equalsIgnoreCase(action)) {
+            if ("register".equalsIgnoreCase(action)) { // create a new account
                 result = UserAccount.registerUser(authUser, authPass);
-            } else if ("delete".equalsIgnoreCase(action)) {
+            } else if ("delete".equalsIgnoreCase(action)) { // must be logged in as that account; on success clear session + cookie
                 if (!authenticated || !user.equals(authUser)) result = "ERR: Login as the account you want to delete.";
                 else result = UserAccount.deleteUser(user, authPass);
                 if (result.startsWith("OK:")) {
@@ -105,10 +105,10 @@ static void handleHttp(String requestLine, BufferedReader in, OutputStream rawOu
                     authenticated = false;
                     user = "guest-" + ClientHandler.deriveStableDeviceId(socket);
                 }
-            } else {
+            } else { // login: check username and password
                 result = UserAccount.verifyLogin(authUser, authPass);
             }
-            if (("register".equalsIgnoreCase(action) || "login".equalsIgnoreCase(action)) && result.startsWith("OK:")) {
+            if (("register".equalsIgnoreCase(action) || "login".equalsIgnoreCase(action)) && result.startsWith("OK:")) { // success: drop old token, create session, set csen_sid cookie
                 if (!token.isEmpty()) {
                     server.webSessions.remove(token);
                     server.webSessionLastSeen.remove(token);
@@ -118,13 +118,13 @@ static void handleHttp(String requestLine, BufferedReader in, OutputStream rawOu
                 authenticated = true;
                 setCookieHeaders = setClientSidHeader + "Set-Cookie: csen_sid=" + token + "; Path=/; HttpOnly; SameSite=Strict\r\n";
             }
-            server.touchWebSession(sid, user, clientIp);
+            server.touchWebSession(sid, user, clientIp); // mark this browser as active
             String location = "/?peer=" + ClientHandler.urlEncode(peer) + "&status=" + ClientHandler.urlEncode(result);
             sendRedirect(rawOut, location, setCookieHeaders);
             return;
         }
 
-        if ("/logout".equals(path)) {
+        if ("/logout".equals(path)) { // remove browser from active list, delete session, clear cookie
             server.activeWebClients.remove(sid);
             if (!token.isEmpty()) {
                 server.webSessions.remove(token);
@@ -135,43 +135,43 @@ static void handleHttp(String requestLine, BufferedReader in, OutputStream rawOu
             return;
         }
 
-        if ("/heartbeat".equals(path)) {
+        if ("/heartbeat".equals(path)) { // keep-alive: mark browser active, reply OK:<active count>
             server.touchWebSession(sid, user, clientIp);
             byte[] bytes = ("OK:" + server.getActiveConnectionsCount()).getBytes(StandardCharsets.UTF_8);
             writeHttpResponse(rawOut, 200, "OK", "text/plain; charset=UTF-8", bytes, setCookieHeaders);
             return;
         }
 
-        if ("/metrics".equals(path)) {
+        if ("/metrics".equals(path)) { // return live stats as JSON
             server.touchWebSession(sid, user, clientIp);
             byte[] bytes = WebClientInfo.buildMetricsJson().getBytes(StandardCharsets.UTF_8);
             writeHttpResponse(rawOut, 200, "OK", "application/json; charset=UTF-8", bytes, setCookieHeaders);
             return;
         }
 
-        if ("/history".equals(path)) {
-            if (!authenticated) {
+        if ("/history".equals(path)) { // chat messages as an HTML fragment, polled every 2s
+            if (!authenticated) { // not logged in -> 401
                 sendHttp(rawOut, 401, "Unauthorized", "text/plain; charset=UTF-8", "Login required.", "");
                 return;
             }
             server.touchWebSession(sid, user, clientIp);
             String selectedPeer = params.getOrDefault("peer", "ALL").trim();
             List<ChatMessage> messages = getVisibleMessages(user, selectedPeer);
-            if (messages == null) {
+            if (messages == null) { // not a member of that group -> 403
                 sendHttp(rawOut, 403, "Forbidden", "text/plain; charset=UTF-8", "You are not a member of that group.", "");
                 return;
             }
             String fragment = renderMessages(messages);
-            acknowledgeWebMessages(user, messages);
+            acknowledgeWebMessages(user, messages); // shown messages leave the offline queue
             writeHttpResponse(rawOut, 200, "OK", "text/html; charset=UTF-8", fragment.getBytes(StandardCharsets.UTF_8), setCookieHeaders);
             return;
         }
 
-        if (("/send".equals(path) || "/group".equals(path)) && !"POST".equals(method)) {
+        if (("/send".equals(path) || "/group".equals(path)) && !"POST".equals(method)) { // only POST allowed -> 405
             sendHttp(rawOut, 405, "Method Not Allowed", "text/plain; charset=UTF-8", "Use POST for this action.", "Allow: POST\r\n");
             return;
         }
-        if ("/send".equals(path) || "/group".equals(path)) {
+        if ("/send".equals(path) || "/group".equals(path)) { // must be logged in, else redirect with a login message
             if (!authenticated) {
                 sendRedirect(rawOut, "/?status=" + ClientHandler.urlEncode("Please login or register first."), "");
                 return;
@@ -179,7 +179,7 @@ static void handleHttp(String requestLine, BufferedReader in, OutputStream rawOu
             server.touchWebSession(sid, user, clientIp);
         }
 
-        if ("/group".equals(path)) {
+        if ("/group".equals(path)) { // create / add / remove / delete group, redirect with result
             String op = params.getOrDefault("op", "").trim();
             String gid = params.getOrDefault("gid", peer).trim();
             String gname = params.getOrDefault("gname", "").trim();
@@ -203,7 +203,7 @@ static void handleHttp(String requestLine, BufferedReader in, OutputStream rawOu
             return;
         }
 
-        if ("/send".equals(path)) {
+        if ("/send".equals(path)) { // route message to peer, then 303 so refresh does not resend
             String message = params.get("msg");
         long sentAt = ClientHandler.parseLongOrDefault(params.get("sentAtMs"), System.currentTimeMillis());
             if (message != null && !message.trim().isEmpty()) server.routeMessage(user, peer, message, "JSON_V1", sentAt);
@@ -211,12 +211,12 @@ static void handleHttp(String requestLine, BufferedReader in, OutputStream rawOu
             return;
         }
 
-        server.touchWebSession(sid, user, clientIp);
-        List<ChatMessage> visibleMessages = getVisibleMessages(user, peer);
+        server.touchWebSession(sid, user, clientIp); // default route: build the full chat page
+        List<ChatMessage> visibleMessages = getVisibleMessages(user, peer); // load this chat's messages and mark them delivered
         if (visibleMessages == null) visibleMessages = Collections.emptyList();
         if (authenticated) acknowledgeWebMessages(user, visibleMessages);
 
-        String chatHeading;
+        String chatHeading; // title: broadcast, group, or private chat
         GroupRoom selectedGroup = UserAccount.resolveGroup(peer);
         if ("ALL".equalsIgnoreCase(peer)) {
             chatHeading = "Broadcast Chat (ALL)";
@@ -228,7 +228,7 @@ static void handleHttp(String requestLine, BufferedReader in, OutputStream rawOu
             chatHeading = "Private Chat: " + escapeHtml(user) + " <-> " + escapeHtml(peer);
         }
 
-        StringBuilder userButtonsHtml = new StringBuilder();
+        StringBuilder userButtonsHtml = new StringBuilder(); // chat buttons: ALL, my groups, known users; selected is highlighted
         userButtonsHtml.append("<a href='/?peer=ALL' style='display:inline-block;padding:4px 9px;margin:2px;border-radius:12px;font-size:12px;text-decoration:none;")
                 .append("ALL".equalsIgnoreCase(peer) ? "background:#075e54;color:#fff;font-weight:bold;" : "background:#e0e0e0;color:#222;")
                 .append("'>ALL</a>");
@@ -248,7 +248,7 @@ static void handleHttp(String requestLine, BufferedReader in, OutputStream rawOu
             }
         }
 
-        String authHtml;
+        String authHtml; // logged in: name, logout, delete form; else login/register form
         if (authenticated) {
             authHtml = "<div style='max-width:500px;margin:0 auto 8px auto;background:#fff;padding:8px 10px;border-radius:8px;font-size:12px;'>"
                     + "Signed in as <b>" + escapeHtml(user) + "</b> &middot; <a href='/logout'>Logout</a>"
@@ -267,7 +267,7 @@ static void handleHttp(String requestLine, BufferedReader in, OutputStream rawOu
                     + (statusBanner.isEmpty() ? "" : "<div style='margin-top:4px;color:#075e54;font-weight:bold;'>" + escapeHtml(statusBanner) + "</div>") + "</div>";
         }
 
-        StringBuilder groupControlsHtml = new StringBuilder();
+        StringBuilder groupControlsHtml = new StringBuilder(); // create-group form; add/remove/delete only for the creator
         if (authenticated) {
             groupControlsHtml.append("<div style='max-width:500px;margin:8px auto;background:#fff;padding:8px 10px;border-radius:8px;font-size:12px;'>")
                     .append("<form method='POST' action='/group' style='display:flex;gap:4px;flex-wrap:wrap;margin-bottom:6px;'>")
@@ -290,10 +290,10 @@ static void handleHttp(String requestLine, BufferedReader in, OutputStream rawOu
             groupControlsHtml.append("</div>");
         }
 
-        String historyHtml = renderMessages(visibleMessages);
+        String historyHtml = renderMessages(visibleMessages); // messages turned into HTML
 
         int activeCount = server.getActiveConnectionsCount();
-        String html = "<!DOCTYPE html><html><head><meta name='viewport' content='width=device-width, initial-scale=1.0'>"
+        String html = "<!DOCTYPE html><html><head><meta name='viewport' content='width=device-width, initial-scale=1.0'>" // page + script: heartbeat/metrics every 3s, history every 2s
                 + "<title>CSEN 503 Chat</title><script>let statusPolling=false;async function pollStatus(){if(statusPolling)return;statusPolling=true;try{await fetch('/heartbeat',{credentials:'same-origin',cache:'no-store'});const response=await fetch('/metrics',{credentials:'same-origin',cache:'no-store'});if(!response.ok)throw new Error('HTTP '+response.status);const m=await response.json();const el=document.getElementById('metricsBar');if(el){el.textContent='Active: '+m.activeConnections+' | Msgs: '+m.totalMessages+' | Throughput: '+m.throughputMsgPerSec+' msg/s | Avg Latency: '+m.avgLatencyMs+' ms';}}catch(error){console.error('Metrics polling failed:',error);const el=document.getElementById('metricsBar');if(el){el.textContent='Metrics unavailable: '+error.message;}}finally{statusPolling=false;}}function pollHistory(){var el=document.getElementById('chatHistory');if(!el)return;var p=new URLSearchParams(location.search).get('peer')||'ALL';fetch('/history?peer='+encodeURIComponent(p),{credentials:'same-origin'}).then(function(r){if(!r.ok)throw new Error('history unavailable');return r.text();}).then(function(h){el.innerHTML=h;el.scrollTop=el.scrollHeight;}).catch(function(error){console.error('History polling failed:',error);});}pollStatus();pollHistory();setInterval(pollStatus,3000);setInterval(pollHistory,2000);</script></head>"
                 + "<body style='font-family:Arial,sans-serif;margin:0;padding:15px;background:#e5ddd5;'>"
                 + "<h3 style='text-align:center;color:#075e54;margin-bottom:4px;'>CSEN 503 Real-Time Chat</h3>"
@@ -305,18 +305,18 @@ static void handleHttp(String requestLine, BufferedReader in, OutputStream rawOu
                 + groupControlsHtml
                 + "<div id='chatHistory' style='max-width:500px;margin:0 auto;height:280px;overflow-y:auto;background:#efeae2;padding:10px;border-radius:10px;border:1px solid #ccc;'>"
                 + (historyHtml.length() > 0 ? historyHtml : "<p style='color:#888;text-align:center;margin-top:105px;'>No messages in this chat log yet.</p>") + "</div>";
-        if (authenticated) {
+        if (authenticated) { // send box only when logged in; stamps sentAtMs with Date.now()
             html += "<form action='/send' method='POST' style='max-width:500px;margin:12px auto 0 auto;display:flex;gap:8px;'>"
                     + "<input type='hidden' name='peer' value='" + escapeHtml(peer) + "'/><input id='msgInput' type='text' name='msg' placeholder='Type a message...' autocomplete='off' required style='flex:1;padding:12px;font-size:16px;border-radius:20px;border:1px solid #ccc;'/>"
                     + "<input type='hidden' id='sentAtMs' name='sentAtMs' value=''/><button type='submit' onclick=\"document.getElementById('sentAtMs').value=Date.now();\" style='padding:12px 20px;font-size:16px;background:#128c7e;color:#fff;border:none;border-radius:20px;font-weight:bold;'>Send</button></form>";
         }
-        html += "<div id='metricsBar' style='max-width:500px;margin:10px auto 0 auto;font-size:12px;color:#333;background:#fff;padding:8px 12px;border-radius:8px;'>Active: " + activeCount
+        html += "<div id='metricsBar' style='max-width:500px;margin:10px auto 0 auto;font-size:12px;color:#333;background:#fff;padding:8px 12px;border-radius:8px;'>Active: " + activeCount // metrics bar with starting values
                 + " | Msgs: " + server.totalMessages.get() + " | Throughput: " + String.format(Locale.US, "%.2f msg/s", getThroughputMsgPerSec())
                 + " | Avg Latency: " + String.format(Locale.US, "%.1f ms", getAvgLatencyMs()) + "</div></body></html>";
-        writeHttpResponse(rawOut, 200, "OK", "text/html; charset=UTF-8", html.getBytes(StandardCharsets.UTF_8), setCookieHeaders);
+        writeHttpResponse(rawOut, 200, "OK", "text/html; charset=UTF-8", html.getBytes(StandardCharsets.UTF_8), setCookieHeaders); // send the page as 200 OK with cookies
     }
 
-    private static List<ChatMessage> getVisibleMessages(String user, String peer) {
+    private static List<ChatMessage> getVisibleMessages(String user, String peer) { // pick the log: ALL, group (members only), or private user::peer
         GroupRoom group = UserAccount.resolveGroup(peer);
         if ("ALL".equalsIgnoreCase(peer)) {
             synchronized (server.groupMessages) { return new ArrayList<>(server.groupMessages); }
@@ -330,7 +330,7 @@ static void handleHttp(String requestLine, BufferedReader in, OutputStream rawOu
         synchronized (log) { return new ArrayList<>(log); }
     }
 
-    private static String renderMessages(List<ChatMessage> messages) {
+    private static String renderMessages(List<ChatMessage> messages) { // one <div> per message: sender, protocol, #seq, escaped body
         StringBuilder html = new StringBuilder();
         for (ChatMessage message : messages) {
             html.append("<div style='margin:8px 0;background:#fff;padding:10px 14px;border-radius:8px;box-shadow:0 1px 3px rgba(0,0,0,0.1);font-size:15px;'><b>")
@@ -341,7 +341,7 @@ static void handleHttp(String requestLine, BufferedReader in, OutputStream rawOu
         return html.toString();
     }
 
-    private static void acknowledgeWebMessages(String user, List<ChatMessage> messages) {
+    private static void acknowledgeWebMessages(String user, List<ChatMessage> messages) { // remove shown messages from offline queue by seq, save state
         ConcurrentLinkedQueue<ChatMessage> queue = server.offlineQueues.get(user);
         if (queue == null || messages.isEmpty()) return;
         Set<Long> visibleSeqs = new HashSet<>();
@@ -350,7 +350,7 @@ static void handleHttp(String requestLine, BufferedReader in, OutputStream rawOu
         if (changed) UserAccount.saveStateFile();
     }
 
-    private static String createWebSession(String username) {
+    private static String createWebSession(String username) { // 32 random bytes -> hex token, store token -> user and time
         byte[] bytes = new byte[32];
         server.RNG.nextBytes(bytes);
         String token = ClientHandler.toHex(bytes);
@@ -359,19 +359,19 @@ static void handleHttp(String requestLine, BufferedReader in, OutputStream rawOu
         return token;
     }
 
-    private static void sendRedirect(OutputStream out, String location, String extraHeaders) throws IOException {
+    private static void sendRedirect(OutputStream out, String location, String extraHeaders) throws IOException { // 303 See Other + Location, no body
         String response = "HTTP/1.1 303 See Other\r\nLocation: " + location + "\r\n"
                 + (extraHeaders == null ? "" : extraHeaders) + "Cache-Control: no-store\r\nConnection: close\r\n\r\n";
         out.write(response.getBytes(StandardCharsets.UTF_8));
         out.flush();
     }
 
-    private static void sendHttp(OutputStream out, int status, String reason, String contentType,
+    private static void sendHttp(OutputStream out, int status, String reason, String contentType, // shortcut for text errors: string -> bytes -> writeHttpResponse
                                  String body, String extraHeaders) throws IOException {
         writeHttpResponse(out, status, reason, contentType, body.getBytes(StandardCharsets.UTF_8), extraHeaders);
     }
 
-    private static void writeHttpResponse(OutputStream out, int status, String reason, String contentType,
+    private static void writeHttpResponse(OutputStream out, int status, String reason, String contentType, // status line, headers, blank line, body; then flush
                                           byte[] body, String extraHeaders) throws IOException {
         String response = "HTTP/1.1 " + status + " " + reason + "\r\nContent-Type: " + contentType
                 + "\r\nContent-Length: " + body.length + "\r\nCache-Control: no-store\r\n"
@@ -382,7 +382,7 @@ static void handleHttp(String requestLine, BufferedReader in, OutputStream rawOu
         out.flush();
     }
 
-    static String buildMetricsJson() {
+    static String buildMetricsJson() { // hand-built JSON of the six live stats
         return "{"
                 + "\"timestamp\":\"" + Instant.now().toString() + "\","
                 + "\"activeConnections\":" + server.getActiveConnectionsCount() + ","
@@ -393,15 +393,15 @@ static void handleHttp(String requestLine, BufferedReader in, OutputStream rawOu
                 + "}";
     }
 
-    private static double getThroughputMsgPerSec() {
+    private static double getThroughputMsgPerSec() { // total messages / seconds since start (lifetime average)
         double elapsedSec = Math.max(0.1, (System.currentTimeMillis() - server.startTimeMs) / 1000.0);
         return server.totalMessages.get() / elapsedSec;
     }
-    private static double getAvgLatencyMs() {
+    private static double getAvgLatencyMs() { // total latency / samples, 0 if no samples
         long samples = server.latencySamples.get();
         return samples == 0 ? 0.0 : (double) server.totalLatencyMs.get() / samples;
     }
-private static String escapeHtml(String str) {
+private static String escapeHtml(String str) { // replace & < > " ' so user text cannot run as HTML
         if (str == null) return "";
         return str.replace("&", "&amp;")
                   .replace("<", "&lt;")
